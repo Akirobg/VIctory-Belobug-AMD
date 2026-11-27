@@ -21,6 +21,10 @@ use super::{Host, HostList, transition};
 /// How often the overlay redraws its buffer.
 const EVERY: Duration = Duration::from_millis(250);
 
+/// How long to wait after a failed HUD-buffer allocation before retrying.
+/// A transient memory spike must not disable the panel until process exit.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+
 /// Base 5x7 glyph bitmap size.
 const GLYPH: (u32, u32) = (5, 7);
 
@@ -69,7 +73,11 @@ fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
     // SAFETY: a plain query.
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
+    if !down {
+        DOWN.store(false, Ordering::Relaxed);
+        return false;
+    }
+    if DOWN.swap(true, Ordering::Relaxed) {
         return false;
     }
     let mut process = 0;
@@ -149,16 +157,22 @@ fn bpp(format: DXGI_FORMAT) -> Option<usize> {
 }
 
 /// IEEE 754 binary16 encoding for a non-negative float in `[0, 1]`.
+/// Rounds the mantissa to nearest (half-up). Values below `2^-14` flush to
+/// zero, which is fine for the sRGB-rounded overlay colours we feed it.
 fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x7f_ffff;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant = bits & 0x7F_FFFF;
     if exp < -14 {
         return 0;
     }
-    let h_exp = ((exp + 15).clamp(0, 31) as u16) << 10;
-    let h_mant = (mant >> 13) as u16;
-    h_exp | h_mant
+    let rounded = (mant + 0x1000) >> 13;
+    if rounded >= 0x400 {
+        // Mantissa rounded up; carry into the exponent.
+        ((exp + 16).clamp(0, 31) as u16) << 10
+    } else {
+        (((exp + 15).clamp(0, 31) as u16) << 10) | (rounded as u16)
+    }
 }
 
 /// Encodes an RGB colour into `dst` (length == `bpp(format)`).
@@ -201,10 +215,11 @@ impl Canvas {
     }
 
     fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
-        let x1 = (x + w).min(self.w as u32) as usize;
-        let y1 = (y + h).min(self.h as u32) as usize;
+        let x1 = x.saturating_add(w).min(self.w as u32) as usize;
+        let y1 = y.saturating_add(h).min(self.h as u32) as usize;
+        let x0 = (x as usize).min(x1);
         for yy in (y as usize).min(y1)..y1 {
-            self.rgb[yy * self.w + (x as usize).min(x1)..yy * self.w + x1].fill(color);
+            self.rgb[yy * self.w + x0..yy * self.w + x1].fill(color);
         }
     }
 
@@ -373,6 +388,11 @@ impl CpuMeter {
     fn sample(&mut self) {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         type NtQuery = unsafe extern "system" fn(u32, *mut u8, u32, *mut u32) -> i32;
+        /// NTSTATUS `STATUS_INFO_LENGTH_MISMATCH` (buffer too small).
+        const LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+        /// Sanity cap on the retry loop (≈ 4096 logical CPUs).
+        const MAX_ENTRIES: usize = 4096;
+
         static FN: OnceLock<Option<NtQuery>> = OnceLock::new();
         let query = *FN.get_or_init(|| unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
@@ -383,15 +403,29 @@ impl CpuMeter {
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuery>(p))
         });
         let Some(query) = query else { return };
-        let n = std::thread::available_parallelism().map_or(8, |n| n.get()).min(64);
-        let mut buf = vec![SysProcPerfInfo::default(); n];
+
+        // Start with the value Windows reports, but never fewer than 64
+        // entries: `available_parallelism` under cgroups can underreport on
+        // big workstations. Grow by doubling on `STATUS_INFO_LENGTH_MISMATCH`
+        // so a machine with >64 logical CPUs still gets per-core stats.
+        let mut n = std::thread::available_parallelism().map_or(64, |n| n.get()).max(64);
+        let mut buf: Vec<SysProcPerfInfo>;
         let mut ret = 0u32;
-        // SystemProcessorPerformanceInformation = 8.
-        let status = unsafe {
-            query(8, buf.as_mut_ptr().cast(), (buf.len() * size_of::<SysProcPerfInfo>()) as u32, &mut ret)
-        };
-        if status < 0 {
-            return;
+        loop {
+            buf = vec![SysProcPerfInfo::default(); n];
+            ret = 0;
+            // SystemProcessorPerformanceInformation = 8.
+            let status = unsafe {
+                query(8, buf.as_mut_ptr().cast(), (buf.len() * size_of::<SysProcPerfInfo>()) as u32, &mut ret)
+            };
+            if status == LENGTH_MISMATCH && n < MAX_ENTRIES {
+                n = (n * 2).min(MAX_ENTRIES);
+                continue;
+            }
+            if status < 0 {
+                return;
+            }
+            break;
         }
         let count = (ret as usize / size_of::<SysProcPerfInfo>()).min(buf.len());
         if count == 0 {
@@ -531,8 +565,16 @@ fn frametime_color(ms: f32) -> [u8; 3] {
     }
 }
 
+/// Truncate to at most `max` bytes without splitting a UTF-8 codepoint.
 fn trunc(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_owned() } else { s[..max].to_owned() }
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 /// Paints the full colour HUD canvas.
@@ -545,7 +587,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.text(14, 12, 4, fps_color(s.fps), &fps_str);
     // Subtle FPS decimal & ms badge on the right of the header.
     let badge = format!("{:.1} FPS", s.fps);
-    c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
+    let badge_x = BASE_W.saturating_sub((badge.len() as u32).saturating_mul(12).saturating_add(14));
+    c.text(badge_x, 24, 2, MUTED, &badge);
 
     // 2. Resolution | draws | GPU ms.
     let row2 = format!("{}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
@@ -580,19 +623,21 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     let bar_w = 3u32;
     let slots = (gw - 4) / bar_w;
     let n = s.history_ms.len().min(slots as usize);
-    let start_x = gx + gw - 2 - (n as u32) * bar_w;
-    for (i, &ms) in s.history_ms[s.history_ms.len() - n..].iter().enumerate() {
-        let frac = (ms / max_scale).clamp(0.02, 1.0);
-        let h = ((frac * (gh - 4) as f32) as u32).max(2);
-        let bx = start_x + i as u32 * bar_w;
-        let by = gy + gh - 2 - h;
-        let top_col = frametime_color(ms);
-        // Warm base fill + crisp coloured cap/spike (matches reference style).
-        let cap = h.min(if ms > 72.0 { h } else { 5 });
-        if h > cap {
-            c.rect(bx, by + cap, bar_w - 1, h - cap, GRAPH_FLOOR);
+    if n > 0 {
+        let start_x = gx + gw - 2 - (n as u32) * bar_w;
+        for (i, &ms) in s.history_ms[s.history_ms.len() - n..].iter().enumerate() {
+            let frac = (ms / max_scale).clamp(0.02, 1.0);
+            let h = ((frac * (gh - 4) as f32) as u32).max(2);
+            let bx = start_x + i as u32 * bar_w;
+            let by = gy + gh - 2 - h;
+            let top_col = frametime_color(ms);
+            // Warm base fill + crisp coloured cap/spike (matches reference style).
+            let cap = h.min(if ms > 72.0 { h } else { 5 });
+            if h > cap {
+                c.rect(bx, by + cap, bar_w - 1, h - cap, GRAPH_FLOOR);
+            }
+            c.rect(bx, by, bar_w - 1, cap, top_col);
         }
-        c.rect(bx, by, bar_w - 1, cap, top_col);
     }
 
     // 5. Hardware & memory rows.
@@ -721,7 +766,8 @@ pub(super) struct Panel {
     frames: u32,
     last: Instant,
     worst: f64,
-    /// What this took since the last text.
+    /// What this took since the last text (informational; not shown).
+    #[allow(dead_code)]
     cost: Duration,
     before: Counters,
     history: VecDeque<f32>,
@@ -730,7 +776,8 @@ pub(super) struct Panel {
     snap: Option<Snapshot>,
     changed: bool,
     buffers: Option<Buffers>,
-    failed: bool,
+    /// A buffer allocation failed at this instant; retry after `RETRY_AFTER`.
+    failed_since: Option<Instant>,
 }
 
 impl Panel {
@@ -749,7 +796,7 @@ impl Panel {
             snap: None,
             changed: false,
             buffers: None,
-            failed: false,
+            failed_since: None,
         }
     }
 
@@ -865,8 +912,17 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        if !shown().load(Ordering::Relaxed) {
             return;
+        }
+        // Throttle retries after a failed allocation. A transient memory
+        // spike should not burn a new allocation every frame; a persistent
+        // one should not disable the panel until process exit.
+        if let Some(at) = self.failed_since {
+            if at.elapsed() < RETRY_AFTER {
+                return;
+            }
+            self.failed_since = None;
         }
         let Some(snap) = self.snap.as_ref() else {
             return;
@@ -877,11 +933,20 @@ impl Panel {
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
+            // Only leak the old buffers once the new ones exist: an allocation
+            // failure must not consume the last working set. (The card may still
+            // read the old ones, which is why we forget rather than drop.)
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
+            match Buffers::new(host, format, scale) {
+                Some(new) => {
+                    self.buffers = Some(new);
+                    self.changed = true;
+                }
+                None => {
+                    self.failed_since = Some(Instant::now());
+                    return;
+                }
+            }
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
